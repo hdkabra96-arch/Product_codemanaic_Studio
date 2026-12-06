@@ -7,7 +7,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Replace with production domain or environment variable
-const BASE_URL = process.env.VITE_SITE_URL || 'https://studio.codemaniac.com';
+const BASE_URL =
+  process.env.VITE_SITE_URL ||
+  process.env.CF_PAGES_URL ||
+  'https://studio.codemaniac.com';
 const TODAY = new Date().toISOString().split('T')[0];
 
 interface SitemapUrl {
