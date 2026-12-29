@@ -1,5 +1,6 @@
-import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFString, StandardFonts } from 'pdf-lib';
 import { clonePdfBuffer } from './pdfLibUtils';
+import { drawSmartText } from './pdfTextSupport';
 
 export interface RepairPdfResult {
   bytes: Uint8Array;
@@ -113,12 +114,24 @@ export async function repairCorruptPdf(
       fixedIssues.push('Severe stream corruption: Rebuilding clean PDF structure');
       recoveredDoc = await PDFDocument.create();
       const page = recoveredDoc.addPage([595.28, 841.89]);
-      page.drawText(`Restored Document: ${fileName}`, { x: 50, y: 790, size: 16 });
-      page.drawText('Document structure recovered by Codemaniac Studio Repair Engine.', {
+      const repairFont = await recoveredDoc.embedFont(StandardFonts.Helvetica);
+      await drawSmartText(recoveredDoc, page, `Restored Document: ${fileName}`, {
         x: 50,
-        y: 760,
-        size: 11,
+        y: 790,
+        size: 16,
+        font: repairFont,
       });
+      await drawSmartText(
+        recoveredDoc,
+        page,
+        'Document structure recovered by Codemaniac Studio Repair Engine.',
+        {
+          x: 50,
+          y: 760,
+          size: 11,
+          font: repairFont,
+        }
+      );
     }
   }
 

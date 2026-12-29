@@ -1,5 +1,6 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { clonePdfBuffer } from './pdfLibUtils';
+import { drawSmartText, measureSmartTextWidth } from './pdfTextSupport';
 
 export type PageNumberPosition =
   | 'bottom-center'
@@ -77,7 +78,7 @@ export async function addPageNumbersToPdf(
       .replace('{n}', String(currentNum))
       .replace('{p}', String(totalPages));
 
-    const textWidth = font.widthOfTextAtSize(label, options.fontSize);
+    const textWidth = measureSmartTextWidth(font, label, options.fontSize, false);
     const textHeight = font.heightAtSize(options.fontSize);
     const m = options.margin || 25;
 
@@ -111,7 +112,7 @@ export async function addPageNumbersToPdf(
         break;
     }
 
-    page.drawText(label, {
+    await drawSmartText(pdfDoc, page, label, {
       x,
       y,
       size: options.fontSize,

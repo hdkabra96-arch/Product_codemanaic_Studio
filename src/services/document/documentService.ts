@@ -9,6 +9,7 @@ import {
   convertPdfToPowerPoint,
 } from '../pdf/officeConversionService';
 import { pdfjsLib } from '../pdf/pdfJsSetup';
+import { drawSmartText, wrapSmartText } from '../pdf/pdfTextSupport';
 
 export interface DocumentMetadata {
   fileName: string;
@@ -99,11 +100,12 @@ export async function processTextToPdf(
 
   // Header Title
   const cleanTitle = fileName.replace(/\.[^/.]+$/, '');
-  currentPage.drawText(cleanTitle, {
+  await drawSmartText(pdfDoc, currentPage, cleanTitle, {
     x: margin,
     y,
     size: fontSize + 6,
     font: boldFont,
+    bold: true,
     color: rgb(0.06, 0.16, 0.26),
   });
   y -= 25;
@@ -120,38 +122,13 @@ export async function processTextToPdf(
       continue;
     }
 
-    const words = rawLine.split(' ');
-    let currentLine = '';
-
-    for (const word of words) {
-      const testLine = currentLine ? `${currentLine} ${word}` : word;
-      const testWidth = font.widthOfTextAtSize(testLine, fontSize);
-
-      if (testWidth > contentWidth) {
-        if (y < margin + lineHeight) {
-          currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
-          y = pageHeight - margin;
-        }
-        currentPage.drawText(currentLine, {
-          x: margin,
-          y,
-          size: fontSize,
-          font,
-          color: rgb(0.12, 0.12, 0.12),
-        });
-        y -= lineHeight;
-        currentLine = word;
-      } else {
-        currentLine = testLine;
-      }
-    }
-
-    if (currentLine) {
+    const wrapped = wrapSmartText(font, rawLine, fontSize, contentWidth, false);
+    for (const wrappedLine of wrapped) {
       if (y < margin + lineHeight) {
         currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
         y = pageHeight - margin;
       }
-      currentPage.drawText(currentLine, {
+      await drawSmartText(pdfDoc, currentPage, wrappedLine, {
         x: margin,
         y,
         size: fontSize,

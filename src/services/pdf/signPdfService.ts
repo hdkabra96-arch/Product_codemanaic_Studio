@@ -1,5 +1,6 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { clonePdfBuffer } from './pdfLibUtils';
+import { drawSmartText } from './pdfTextSupport';
 
 export interface SignaturePlacement {
   signatureDataUrl: string; // Base64 PNG
@@ -63,7 +64,7 @@ export async function signPdfDocument(
         .filter(Boolean)
         .join(' · ');
 
-      page.drawText(label, {
+      await drawSmartText(pdfDoc, page, label, {
         x,
         y: Math.max(5, y - 10),
         size: 7.5,

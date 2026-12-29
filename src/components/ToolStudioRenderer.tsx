@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { PDFDocument, PDFName, StandardFonts, rgb } from 'pdf-lib';
+import { drawSmartText } from '../services/pdf/pdfTextSupport';
 import { ToolItem } from '../types';
 
 // PDF Tools
@@ -170,31 +171,37 @@ export async function generateConvertedPdf(
     }
 
     if (!embedded) {
-      page.drawText(uploadedFile.name, {
+      await drawSmartText(pdfDoc, page, uploadedFile.name, {
         x: 50,
         y: 780,
         size: 20,
         font: boldFont,
+        bold: true,
         color: rgb(0.06, 0.16, 0.26),
       });
-      page.drawText('Converted with Codemaniac Studio PDF Conversion Engine', {
-        x: 50,
-        y: 750,
-        size: 12,
-        font: regularFont,
-        color: rgb(0.85, 0.51, 0.09),
-      });
-      page.drawText(`Quality Preset: ${qualityPreset}`, {
+      await drawSmartText(
+        pdfDoc,
+        page,
+        'Converted with Codemaniac Studio PDF Conversion Engine',
+        {
+          x: 50,
+          y: 750,
+          size: 12,
+          font: regularFont,
+          color: rgb(0.85, 0.51, 0.09),
+        }
+      );
+      await drawSmartText(pdfDoc, page, `Quality Preset: ${qualityPreset}`, {
         x: 50,
         y: 725,
         size: 11,
         font: regularFont,
         color: rgb(0.38, 0.46, 0.54),
       });
-      page.drawText(
-        `Original File: ${uploadedFile.name} (${(
-          uploadedFile.size / 1024
-        ).toFixed(1)} KB)`,
+      await drawSmartText(
+        pdfDoc,
+        page,
+        `Original File: ${uploadedFile.name} (${(uploadedFile.size / 1024).toFixed(1)} KB)`,
         {
           x: 50,
           y: 700,

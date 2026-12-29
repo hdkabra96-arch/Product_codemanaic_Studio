@@ -1,5 +1,6 @@
 import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 import { clonePdfBuffer } from './pdfLibUtils';
+import { drawSmartText, measureSmartTextWidth } from './pdfTextSupport';
 
 export interface WatermarkOptions {
   type: 'text' | 'image';
@@ -70,7 +71,7 @@ export async function applyWatermarkToPdf(
 
     if (options.type === 'text' && options.text) {
       const text = options.text;
-      const textWidth = font.widthOfTextAtSize(text, options.fontSize);
+      const textWidth = measureSmartTextWidth(font, text, options.fontSize, true);
       const textHeight = font.heightAtSize(options.fontSize);
 
       let x = (width - textWidth) / 2;
@@ -90,11 +91,12 @@ export async function applyWatermarkToPdf(
         y = 50;
       }
 
-      page.drawText(text, {
+      await drawSmartText(pdfDoc, page, text, {
         x,
         y,
         size: options.fontSize,
         font,
+        bold: true,
         color: rgb(color.r, color.g, color.b),
         opacity: options.opacity,
         rotate: degrees(options.rotation),
@@ -171,11 +173,12 @@ export async function saveEditedPdf(
 
     if (annot.type === 'text' && annot.text) {
       const fSize = annot.fontSize || 16;
-      page.drawText(annot.text, {
+      await drawSmartText(pdfDoc, page, annot.text, {
         x,
         y,
         size: fSize,
         font: boldFont,
+        bold: true,
         color: rgb(c.r, c.g, c.b),
         opacity,
       });

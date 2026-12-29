@@ -19,9 +19,10 @@ import * as XLSX from 'xlsx';
 import pptxgen from 'pptxgenjs';
 import mammoth from 'mammoth';
 import JSZip from 'jszip';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, PDFImage, PDFPage, StandardFonts, rgb } from 'pdf-lib';
 import { extractTextFromPdf, renderPdfPageToCanvas, clonePdfBuffer, getPdfPageCount } from './pdfLibUtils';
 import { pdfjsLib } from './pdfJsSetup';
+import { drawSmartText, measureSmartTextWidth, wrapSmartText } from './pdfTextSupport';
 
 export interface DocumentAnalysisResult {
   fileType: string;
@@ -1150,18 +1151,65 @@ export async function convertPdfToPowerPoint(
   return pptxBlob;
 }
 
+async function embedDataUrlImage(pdfDoc: PDFDocument, dataUrl: string): Promise<PDFImage | null> {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx === -1) return null;
+    const header = dataUrl.slice(0, commaIdx).toLowerCase();
+    const base64 = dataUrl.slice(commaIdx + 1);
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+
+    if (header.includes('image/png')) {
+      return await pdfDoc.embedPng(bytes);
+    }
+    if (header.includes('image/jpeg') || header.includes('image/jpg')) {
+      return await pdfDoc.embedJpg(bytes);
+    }
+
+    // Fallback for WebP/GIF/SVG/BMP: convert to PNG via offscreen canvas in browser
+    if (typeof document !== 'undefined') {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = reject;
+        el.src = dataUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || 400;
+      canvas.height = img.naturalHeight || 300;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(img, 0, 0);
+        const pngUrl = canvas.toDataURL('image/png');
+        const pngB64 = pngUrl.split(',')[1];
+        const pngBin = atob(pngB64);
+        const pngBytes = new Uint8Array(pngBin.length);
+        for (let i = 0; i < pngBin.length; i++) {
+          pngBytes[i] = pngBin.charCodeAt(i);
+        }
+        return await pdfDoc.embedPng(pngBytes);
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Word (.docx) to PDF
- * Converts DOCX files to clean, professionally formatted multi-page PDFs with proper margins and headers.
+ * Converts DOCX files to clean, formatted multi-page PDFs preserving Unicode scripts
+ * (Hindi/Devanagari, Gujarati, Arabic, emojis, rupee symbols), tables, headings, lists, and photos.
  */
 export async function convertWordToPdf(docxBuffer: ArrayBuffer): Promise<Blob> {
   const inputOptions: any = {
     arrayBuffer: docxBuffer,
     buffer: typeof Buffer !== 'undefined' ? Buffer.from(docxBuffer) : docxBuffer,
   };
-  const result = await mammoth.extractRawText(inputOptions);
-  const rawText = result.value || 'Empty Word document';
-  const lines = rawText.split('\n');
 
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setProducer('Codemaniac Studio Word to PDF Converter');
@@ -1172,95 +1220,306 @@ export async function convertWordToPdf(docxBuffer: ArrayBuffer): Promise<Blob> {
 
   const pageWidth = 595.28; // Standard A4
   const pageHeight = 841.89;
-  const margin = 54;
+  const margin = 50;
   const contentWidth = pageWidth - margin * 2;
-  const lineHeight = 15;
+  const footerReserve = 42;
 
-  let currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
+  let currentPage: PDFPage = pdfDoc.addPage([pageWidth, pageHeight]);
   let y = pageHeight - margin;
   let pageNumber = 1;
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) {
-      y -= lineHeight * 0.8;
-      continue;
+  const addNewPage = async () => {
+    await drawSmartText(pdfDoc, currentPage, `Page ${pageNumber}`, {
+      x: pageWidth / 2 - 15,
+      y: 25,
+      size: 9,
+      font,
+      color: rgb(0.5, 0.5, 0.5),
+    });
+    currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
+    pageNumber++;
+    y = pageHeight - margin;
+  };
+
+  const ensureSpace = async (neededHeight: number) => {
+    if (y - neededHeight < margin + footerReserve) {
+      await addNewPage();
     }
+  };
 
-    // Check if line is a title or section heading
-    const isHeading =
-      line.length < 55 &&
-      !line.endsWith('.') &&
-      (/^[A-Z0-9\s:—–-]+$/.test(line) || /^(Chapter|Section|\d+\.)/i.test(line));
+  const drawTextParagraph = async (
+    text: string,
+    opts: { size: number; bold: boolean; color: ReturnType<typeof rgb>; indent?: number; spaceAfter?: number }
+  ) => {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    const indent = opts.indent || 0;
+    const activeFont = opts.bold ? boldFont : font;
+    const lineHeight = opts.size * 1.45;
+    const wrapped = wrapSmartText(activeFont, clean, opts.size, contentWidth - indent, opts.bold);
 
-    const currentFont = isHeading ? boldFont : font;
-    const currentSize = isHeading ? 14 : 10;
-    const currentLineHeight = isHeading ? 22 : lineHeight;
-
-    // Word wrapping
-    const words = line.split(' ');
-    let currentLine = '';
-
-    for (const word of words) {
-      const testLine = currentLine ? `${currentLine} ${word}` : word;
-      const testWidth = currentFont.widthOfTextAtSize(testLine, currentSize);
-
-      if (testWidth > contentWidth) {
-        if (y < margin + currentLineHeight + 20) {
-          // Draw page footer
-          currentPage.drawText(`Page ${pageNumber}`, {
-            x: pageWidth / 2 - 15,
-            y: 25,
-            size: 9,
-            font,
-            color: rgb(0.5, 0.5, 0.5),
-          });
-          currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
-          pageNumber++;
-          y = pageHeight - margin;
-        }
-
-        currentPage.drawText(currentLine, {
-          x: margin,
-          y,
-          size: currentSize,
-          font: currentFont,
-          color: isHeading ? rgb(0.06, 0.16, 0.26) : rgb(0.15, 0.15, 0.15),
-        });
-        y -= currentLineHeight;
-        currentLine = word;
-      } else {
-        currentLine = testLine;
-      }
-    }
-
-    if (currentLine) {
-      if (y < margin + currentLineHeight + 20) {
-        currentPage.drawText(`Page ${pageNumber}`, {
-          x: pageWidth / 2 - 15,
-          y: 25,
-          size: 9,
-          font,
-          color: rgb(0.5, 0.5, 0.5),
-        });
-        currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
-        pageNumber++;
-        y = pageHeight - margin;
-      }
-
-      currentPage.drawText(currentLine, {
-        x: margin,
+    for (const line of wrapped) {
+      await ensureSpace(lineHeight);
+      await drawSmartText(pdfDoc, currentPage, line, {
+        x: margin + indent,
         y,
-        size: currentSize,
-        font: currentFont,
-        color: isHeading ? rgb(0.06, 0.16, 0.26) : rgb(0.15, 0.15, 0.15),
+        size: opts.size,
+        font: activeFont,
+        bold: opts.bold,
+        color: opts.color,
       });
-      y -= currentLineHeight;
+      y -= lineHeight;
+    }
+    y -= opts.spaceAfter ?? 5;
+  };
+
+  // Prefer rich HTML extraction (preserves images, tables, headings, bold, lists)
+  let renderedRichHtml = false;
+  if (typeof DOMParser !== 'undefined') {
+    try {
+      const htmlResult = await mammoth.convertToHtml(inputOptions);
+      const html = htmlResult.value;
+      if (html && html.trim()) {
+        renderedRichHtml = true;
+        const parser = new DOMParser();
+        const dom = parser.parseFromString(html, 'text/html');
+
+        const processElement = async (el: Element) => {
+          const tag = el.tagName.toLowerCase();
+
+          if (tag === 'img') {
+            const src = el.getAttribute('src') || '';
+            if (src.startsWith('data:image/')) {
+              const embedded = await embedDataUrlImage(pdfDoc, src);
+              if (embedded) {
+                const maxImgW = Math.min(contentWidth, 260);
+                const maxImgH = 260;
+                const dims = embedded.scaleToFit(maxImgW, maxImgH);
+                await ensureSpace(dims.height + 12);
+                currentPage.drawImage(embedded, {
+                  x: margin,
+                  y: y - dims.height,
+                  width: dims.width,
+                  height: dims.height,
+                });
+                y -= dims.height + 12;
+              }
+            }
+            return;
+          }
+
+          if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
+            const sizeMap: Record<string, number> = { h1: 17, h2: 14, h3: 12, h4: 11, h5: 10.5, h6: 10 };
+            y -= 4;
+            await drawTextParagraph(el.textContent || '', {
+              size: sizeMap[tag] || 12,
+              bold: true,
+              color: rgb(0.06, 0.23, 0.36),
+              spaceAfter: 6,
+            });
+            return;
+          }
+
+          if (tag === 'ul' || tag === 'ol') {
+            const items = Array.from(el.children).filter((c) => c.tagName.toLowerCase() === 'li');
+            for (let idx = 0; idx < items.length; idx++) {
+              const prefix = tag === 'ol' ? `${idx + 1}. ` : '•  ';
+              const itemText = `${prefix}${(items[idx].textContent || '').trim()}`;
+              await drawTextParagraph(itemText, {
+                size: 10,
+                bold: false,
+                color: rgb(0.15, 0.15, 0.15),
+                indent: 14,
+                spaceAfter: 4,
+              });
+            }
+            y -= 3;
+            return;
+          }
+
+          if (tag === 'table') {
+            const rows = Array.from(el.querySelectorAll('tr'));
+            if (rows.length === 0) return;
+
+            const maxCols = Math.max(1, ...rows.map((r) => r.querySelectorAll('th, td').length));
+            const colWidth = contentWidth / maxCols;
+            const cellPadX = 6;
+            const cellPadY = 5;
+            const cellFontSize = 9;
+            const cellLineHeight = 13;
+
+            for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+              const cells = Array.from(rows[rIdx].querySelectorAll('th, td'));
+              const isHeader = rIdx === 0 || cells.some((c) => c.tagName.toLowerCase() === 'th');
+              const cellFont = isHeader ? boldFont : font;
+
+              // Also extract any images inside table cells
+              const cellImgs = rows[rIdx].querySelectorAll('img');
+              for (const imgEl of Array.from(cellImgs)) {
+                const src = imgEl.getAttribute('src') || '';
+                if (src.startsWith('data:image/')) {
+                  const embedded = await embedDataUrlImage(pdfDoc, src);
+                  if (embedded) {
+                    const dims = embedded.scaleToFit(140, 140);
+                    await ensureSpace(dims.height + 10);
+                    currentPage.drawImage(embedded, {
+                      x: margin,
+                      y: y - dims.height,
+                      width: dims.width,
+                      height: dims.height,
+                    });
+                    y -= dims.height + 8;
+                  }
+                }
+              }
+
+              const wrappedCols: string[][] = [];
+              let maxLinesInRow = 1;
+              for (let cIdx = 0; cIdx < maxCols; cIdx++) {
+                const txt = (cells[cIdx]?.textContent || '').replace(/\s+/g, ' ').trim();
+                const wrapped = wrapSmartText(cellFont, txt, cellFontSize, colWidth - cellPadX * 2, isHeader);
+                wrappedCols.push(wrapped);
+                maxLinesInRow = Math.max(maxLinesInRow, wrapped.length);
+              }
+
+              const rowHeight = maxLinesInRow * cellLineHeight + cellPadY * 2;
+              await ensureSpace(rowHeight);
+
+              const rowTopY = y;
+              const rowBottomY = y - rowHeight;
+
+              // Background shading
+              if (isHeader) {
+                currentPage.drawRectangle({
+                  x: margin,
+                  y: rowBottomY,
+                  width: contentWidth,
+                  height: rowHeight,
+                  color: rgb(0.09, 0.41, 0.67),
+                });
+              } else if (rIdx % 2 === 0) {
+                currentPage.drawRectangle({
+                  x: margin,
+                  y: rowBottomY,
+                  width: contentWidth,
+                  height: rowHeight,
+                  color: rgb(0.95, 0.96, 0.98),
+                });
+              }
+
+              // Cell borders & text
+              for (let cIdx = 0; cIdx < maxCols; cIdx++) {
+                const cellX = margin + cIdx * colWidth;
+                currentPage.drawRectangle({
+                  x: cellX,
+                  y: rowBottomY,
+                  width: colWidth,
+                  height: rowHeight,
+                  borderColor: rgb(0.83, 0.87, 0.91),
+                  borderWidth: 0.5,
+                });
+
+                const lines = wrappedCols[cIdx];
+                for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+                  const textY = rowTopY - cellPadY - cellFontSize - lIdx * cellLineHeight + 2;
+                  await drawSmartText(pdfDoc, currentPage, lines[lIdx], {
+                    x: cellX + cellPadX,
+                    y: textY,
+                    size: cellFontSize,
+                    font: cellFont,
+                    bold: isHeader,
+                    color: isHeader ? rgb(1, 1, 1) : rgb(0.15, 0.15, 0.15),
+                  });
+                }
+              }
+
+              y = rowBottomY;
+            }
+            y -= 10;
+            return;
+          }
+
+          if (tag === 'p' || tag === 'div' || tag === 'blockquote') {
+            // Render any inline images inside the paragraph first
+            const imgs = Array.from(el.querySelectorAll('img'));
+            for (const imgEl of imgs) {
+              const src = imgEl.getAttribute('src') || '';
+              if (src.startsWith('data:image/')) {
+                const embedded = await embedDataUrlImage(pdfDoc, src);
+                if (embedded) {
+                  const dims = embedded.scaleToFit(Math.min(contentWidth, 240), 240);
+                  await ensureSpace(dims.height + 10);
+                  currentPage.drawImage(embedded, {
+                    x: margin,
+                    y: y - dims.height,
+                    width: dims.width,
+                    height: dims.height,
+                  });
+                  y -= dims.height + 10;
+                }
+              }
+            }
+
+            const text = (el.textContent || '').trim();
+            if (text) {
+              const isAllBold =
+                el.children.length === 1 &&
+                (el.children[0].tagName.toLowerCase() === 'strong' || el.children[0].tagName.toLowerCase() === 'b') &&
+                text.length < 80;
+              await drawTextParagraph(text, {
+                size: isAllBold ? 11 : 10,
+                bold: isAllBold,
+                color: isAllBold ? rgb(0.06, 0.23, 0.36) : rgb(0.15, 0.15, 0.15),
+                spaceAfter: 5,
+              });
+            }
+            return;
+          }
+
+          // Recurse for wrapper containers
+          for (const child of Array.from(el.children)) {
+            await processElement(child);
+          }
+        };
+
+        for (const child of Array.from(dom.body.children)) {
+          await processElement(child);
+        }
+      }
+    } catch {
+      renderedRichHtml = false;
+    }
+  }
+
+  // Fallback to raw text extraction if HTML rendering wasn't used
+  if (!renderedRichHtml) {
+    const result = await mammoth.extractRawText(inputOptions);
+    const rawText = result.value || 'Empty Word document';
+    const lines = rawText.split('\n');
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        y -= 12;
+        continue;
+      }
+
+      const isHeading =
+        line.length < 55 &&
+        !line.endsWith('.') &&
+        (/^[A-Z0-9\s:—–-]+$/.test(line) || /^(Chapter|Section|\d+\.)/i.test(line));
+
+      await drawTextParagraph(line, {
+        size: isHeading ? 14 : 10,
+        bold: isHeading,
+        color: isHeading ? rgb(0.06, 0.16, 0.26) : rgb(0.15, 0.15, 0.15),
+        spaceAfter: isHeading ? 8 : 4,
+      });
     }
   }
 
   // Draw footer on final page
-  currentPage.drawText(`Page ${pageNumber}`, {
+  await drawSmartText(pdfDoc, currentPage, `Page ${pageNumber}`, {
     x: pageWidth / 2 - 15,
     y: 25,
     size: 9,
@@ -1299,11 +1558,12 @@ export async function convertExcelToPdf(xlsxBuffer: ArrayBuffer): Promise<Blob> 
     let y = pageHeight - margin;
 
     // Sheet Header
-    currentPage.drawText(`Sheet: ${sheetName}`, {
+    await drawSmartText(pdfDoc, currentPage, `Sheet: ${sheetName}`, {
       x: margin,
       y,
       size: 15,
       font: boldFont,
+      bold: true,
       color: rgb(0.06, 0.16, 0.26),
     });
     y -= 26;
@@ -1353,11 +1613,12 @@ export async function convertExcelToPdf(xlsxBuffer: ArrayBuffer): Promise<Blob> 
         const val = row[cIdx] !== undefined && row[cIdx] !== null ? String(row[cIdx]) : '';
         const truncated = val.length > 25 ? val.slice(0, 22) + '...' : val;
 
-        currentPage.drawText(truncated, {
+        await drawSmartText(pdfDoc, currentPage, truncated, {
           x: margin + cIdx * colWidth + 5,
           y: y + 2,
           size: isHeader ? 9.5 : 8.5,
           font: currentFont,
+          bold: isHeader,
           color: isHeader ? rgb(0.06, 0.16, 0.26) : rgb(0.15, 0.15, 0.15),
         });
       }
@@ -1368,7 +1629,7 @@ export async function convertExcelToPdf(xlsxBuffer: ArrayBuffer): Promise<Blob> 
 
   if (pdfDoc.getPageCount() === 0) {
     const fallback = pdfDoc.addPage([pageWidth, pageHeight]);
-    fallback.drawText('Excel document contains no readable sheets.', {
+    await drawSmartText(pdfDoc, fallback, 'Excel document contains no readable sheets.', {
       x: margin,
       y: pageHeight - margin,
       size: 12,
@@ -1409,11 +1670,12 @@ export async function convertPowerPointToPdf(pptxBuffer: ArrayBuffer): Promise<B
 
   if (slideFiles.length === 0) {
     const page = pdfDoc.addPage([pageWidth, pageHeight]);
-    page.drawText('PowerPoint Presentation (Converted)', {
+    await drawSmartText(pdfDoc, page, 'PowerPoint Presentation (Converted)', {
       x: margin,
       y: pageHeight - margin,
       size: 20,
       font: boldFont,
+      bold: true,
     });
   } else {
     for (let i = 0; i < slideFiles.length; i++) {
@@ -1438,7 +1700,7 @@ export async function convertPowerPointToPdf(pptxBuffer: ArrayBuffer): Promise<B
       });
 
       // Top slide indicator
-      page.drawText(`Slide ${i + 1}`, {
+      await drawSmartText(pdfDoc, page, `Slide ${i + 1}`, {
         x: pageWidth - margin - 50,
         y: pageHeight - 40,
         size: 10,
@@ -1453,17 +1715,18 @@ export async function convertPowerPointToPdf(pptxBuffer: ArrayBuffer): Promise<B
         if (y < margin + 25) break;
 
         if (isFirst) {
-          page.drawText(line.slice(0, 60), {
+          await drawSmartText(pdfDoc, page, line.slice(0, 60), {
             x: margin,
             y,
             size: 22,
             font: boldFont,
+            bold: true,
             color: rgb(0.06, 0.16, 0.26),
           });
           y -= 38;
           isFirst = false;
         } else {
-          page.drawText(`•  ${line.slice(0, 95)}`, {
+          await drawSmartText(pdfDoc, page, `•  ${line.slice(0, 95)}`, {
             x: margin + 15,
             y,
             size: 13,
@@ -1475,11 +1738,12 @@ export async function convertPowerPointToPdf(pptxBuffer: ArrayBuffer): Promise<B
       }
 
       if (extractedLines.length === 0) {
-        page.drawText(`Slide ${i + 1} (Visual Slide Content)`, {
+        await drawSmartText(pdfDoc, page, `Slide ${i + 1} (Visual Slide Content)`, {
           x: margin,
           y: pageHeight / 2,
           size: 16,
           font: boldFont,
+          bold: true,
           color: rgb(0.4, 0.4, 0.4),
         });
       }

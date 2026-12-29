@@ -1,4 +1,5 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { drawSmartText, wrapSmartText } from './pdfTextSupport';
 
 export interface HtmlToPdfOptions {
   pageSize: 'a4' | 'letter';
@@ -80,17 +81,18 @@ export async function convertHtmlToPdf(
   let y = height - margin;
 
   // Header
-  currentPage.drawText(title, {
+  await drawSmartText(pdfDoc, currentPage, title, {
     x: margin,
     y: y - 18,
     size: 20,
     font: fontBold,
+    bold: true,
     color: rgb(0.06, 0.16, 0.26),
   });
   y -= 32;
 
   if (sourceUrl) {
-    currentPage.drawText(`Source: ${sourceUrl}`, {
+    await drawSmartText(pdfDoc, currentPage, `Source: ${sourceUrl}`, {
       x: margin,
       y: y - 10,
       size: 9,
@@ -114,48 +116,23 @@ export async function convertHtmlToPdf(
   const lineHeight = 16;
 
   for (const block of lines) {
-    // Word wrap
-    const words = block.split(/\s+/);
-    let line = '';
-
-    for (const word of words) {
-      const testLine = line ? `${line} ${word}` : word;
-      const testWidth = fontRegular.widthOfTextAtSize(testLine, fontSize);
-
-      if (testWidth > contentWidth && line) {
-        if (y < margin + 40) {
-          currentPage = pdfDoc.addPage([width, height]);
-          y = height - margin;
-        }
-
-        currentPage.drawText(line, {
-          x: margin,
-          y,
-          size: fontSize,
-          font: fontRegular,
-          color: rgb(0.12, 0.18, 0.24),
-        });
-        y -= lineHeight;
-        line = word;
-      } else {
-        line = testLine;
-      }
-    }
-
-    if (line) {
+    const wrapped = wrapSmartText(fontRegular, block, fontSize, contentWidth, false);
+    for (const line of wrapped) {
       if (y < margin + 40) {
         currentPage = pdfDoc.addPage([width, height]);
         y = height - margin;
       }
-
-      currentPage.drawText(line, {
+      await drawSmartText(pdfDoc, currentPage, line, {
         x: margin,
         y,
         size: fontSize,
         font: fontRegular,
         color: rgb(0.12, 0.18, 0.24),
       });
-      y -= lineHeight + 6; // paragraph spacing
+      y -= lineHeight;
+    }
+    if (wrapped.length > 0) {
+      y -= 6; // paragraph spacing
     }
   }
 

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { drawSmartText, measureSmartTextWidth, wrapSmartText } from '../../services/pdf/pdfTextSupport';
 
 export const TextToPdfTool: React.FC = () => {
   const [docTitle, setDocTitle] = useState<string>('My Document');
@@ -87,23 +88,9 @@ export const TextToPdfTool: React.FC = () => {
           continue;
         }
 
-        const words = p.split(' ');
-        let currentLine = '';
-
-        for (const w of words) {
-          const testLine = currentLine ? `${currentLine} ${w}` : w;
-          const textWidth = font.widthOfTextAtSize(testLine, fontSize);
-
-          if (textWidth > contentWidth) {
-            linesToDraw.push({ text: currentLine, isHeading: false });
-            currentLine = w;
-          } else {
-            currentLine = testLine;
-          }
-        }
-
-        if (currentLine) {
-          linesToDraw.push({ text: currentLine, isHeading: false });
+        const wrapped = wrapSmartText(font, p, fontSize, contentWidth, false);
+        for (const wLine of wrapped) {
+          linesToDraw.push({ text: wLine, isHeading: false });
         }
       }
 
@@ -112,18 +99,19 @@ export const TextToPdfTool: React.FC = () => {
 
       // Header block
       if (docTitle.trim()) {
-        currentPage.drawText(docTitle, {
+        await drawSmartText(pdfDoc, currentPage, docTitle, {
           x: margin,
           y: currentY - 10,
           size: fontSize + 10,
           font: boldFont,
+          bold: true,
           color: rgb(0.06, 0.16, 0.26),
         });
         currentY -= 35;
       }
 
       if (docAuthor.trim()) {
-        currentPage.drawText(`Author: ${docAuthor}`, {
+        await drawSmartText(pdfDoc, currentPage, `Author: ${docAuthor}`, {
           x: margin,
           y: currentY,
           size: fontSize - 2,
@@ -151,18 +139,19 @@ export const TextToPdfTool: React.FC = () => {
 
         if (lineObj.isHeading) {
           currentY -= 8;
-          currentPage.drawText(lineObj.text, {
+          await drawSmartText(pdfDoc, currentPage, lineObj.text, {
             x: margin,
             y: currentY,
             size: fontSize + 4,
             font: boldFont,
+            bold: true,
             color: rgb(0.06, 0.16, 0.26),
           });
           currentY -= lineHeight * 1.3;
         } else if (lineObj.text === '') {
           currentY -= lineHeight * 0.7;
         } else {
-          currentPage.drawText(lineObj.text, {
+          await drawSmartText(pdfDoc, currentPage, lineObj.text, {
             x: margin,
             y: currentY,
             size: fontSize,
@@ -178,8 +167,8 @@ export const TextToPdfTool: React.FC = () => {
         for (let i = 0; i < pages.length; i++) {
           const p = pages[i];
           const pageNumStr = `Page ${i + 1} of ${pages.length}`;
-          const pageNumWidth = font.widthOfTextAtSize(pageNumStr, 9);
-          p.drawText(pageNumStr, {
+          const pageNumWidth = measureSmartTextWidth(font, pageNumStr, 9, false);
+          await drawSmartText(pdfDoc, p, pageNumStr, {
             x: (pageWidth - pageNumWidth) / 2,
             y: margin / 2,
             size: 9,
