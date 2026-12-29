@@ -14,6 +14,9 @@ import {
   Header,
   Footer,
   PageNumber,
+  ImageRun,
+  TabStopType,
+  TabStopPosition,
 } from 'docx';
 import * as XLSX from 'xlsx';
 import pptxgen from 'pptxgenjs';
@@ -66,12 +69,14 @@ export async function analyzeDocumentForConversion(
     let totalChars = 0;
     let detectedTables = 0;
     let detectedHeadings = 0;
+    let detectedImages = 0;
 
     try {
       const structured = await extractStructuredPdfDoc(buffer);
       totalPages = structured.pages.length || 1;
 
       for (const page of structured.pages) {
+        detectedImages += page.images.length;
         let i = 0;
         while (i < page.lines.length) {
           const line = page.lines[i];
@@ -154,7 +159,7 @@ export async function analyzeDocumentForConversion(
       totalCharacters: totalChars,
       detectedTables,
       detectedHeadings,
-      detectedImages: totalPages,
+      detectedImages,
       readinessScore,
       summary,
       fidelityPlan,
@@ -334,6 +339,19 @@ interface StructuredPdfItem {
   y: number;
   w: number;
   fontSize: number;
+  isBold: boolean;
+  isItalic: boolean;
+  fontFamily: 'Times New Roman' | 'Calibri' | 'Courier New';
+  script?: 'normal' | 'super' | 'sub';
+}
+
+interface StructuredPdfSpan {
+  text: string;
+  isBold: boolean;
+  isItalic: boolean;
+  fontFamily: 'Times New Roman' | 'Calibri' | 'Courier New';
+  fontSize: number;
+  script: 'normal' | 'super' | 'sub';
 }
 
 interface StructuredPdfCell {
@@ -341,28 +359,277 @@ interface StructuredPdfCell {
   x: number;
   w: number;
   fontSize: number;
+  spans: StructuredPdfSpan[];
 }
 
 interface StructuredPdfLine {
   y: number;
   fontSize: number;
+  xStart: number;
+  xEnd: number;
+  alignment: 'left' | 'center' | 'right';
   cells: StructuredPdfCell[];
   fullText: string;
 }
 
+interface StructuredPdfImage {
+  yTop: number;
+  yBottom: number;
+  xLeft: number;
+  widthPts: number;
+  heightPts: number;
+  alignment: 'left' | 'center' | 'right';
+  pngData: Uint8Array;
+}
+
 interface StructuredPdfPage {
   pageNumber: number;
+  pageWidth: number;
+  pageHeight: number;
   lines: StructuredPdfLine[];
+  images: StructuredPdfImage[];
 }
 
 interface StructuredPdfDoc {
   runningHeader: string;
+  hasFooter: boolean;
   pages: StructuredPdfPage[];
 }
 
+function resolvePdfFontStyle(
+  page: any,
+  styles: Record<string, any>,
+  fontName: string
+): { isBold: boolean; isItalic: boolean; fontFamily: 'Times New Roman' | 'Calibri' | 'Courier New' } {
+  let isBold = false;
+  let isItalic = false;
+  let fontObjName = '';
+
+  try {
+    const fObj = page.commonObjs?.get(fontName);
+    if (fObj) {
+      isBold = Boolean(fObj.bold);
+      isItalic = Boolean(fObj.italic);
+      fontObjName = String(fObj.name || '');
+    }
+  } catch {
+    // ignore unresolved font lookup
+  }
+
+  const cssFamily = String(styles?.[fontName]?.fontFamily || '');
+  const combined = `${fontObjName} ${cssFamily}`.toLowerCase();
+
+  if (!isBold && /bold|black|heavy|semibold|demibold/.test(combined)) isBold = true;
+  if (!isItalic && /italic|oblique/.test(combined)) isItalic = true;
+
+  let fontFamily: 'Times New Roman' | 'Calibri' | 'Courier New' = 'Calibri';
+  if (/courier|mono/.test(combined)) {
+    fontFamily = 'Courier New';
+  } else if (/times|serif/.test(combined) && !/sans-serif/.test(combined)) {
+    fontFamily = 'Times New Roman';
+  }
+
+  return { isBold, isItalic, fontFamily };
+}
+
+async function extractPageVisualImages(
+  page: any,
+  pageWidth: number,
+  pageHeight: number,
+  rawTextItems: StructuredPdfItem[]
+): Promise<StructuredPdfImage[]> {
+  if (typeof document === 'undefined') return [];
+
+  const ops = await page.getOperatorList();
+  const OPS = pdfjsLib.OPS as Record<string, number>;
+  const Util = pdfjsLib.Util;
+
+  const detectedBoxes: Array<{ minX: number; minY: number; maxX: number; maxY: number; isVector: boolean }> = [];
+  let ctm: number[] = [1, 0, 0, 1, 0, 0];
+  const stack: number[][] = [];
+  const formDepthStack: number[] = [];
+
+  const highestTextY =
+    rawTextItems.length > 0 ? Math.max(...rawTextItems.map((t) => t.y)) : 0;
+
+  const vectorHeaderBoxes: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [];
+
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i];
+    const args = ops.argsArray[i];
+
+    if (fn === OPS.save) {
+      stack.push([...ctm]);
+    } else if (fn === OPS.restore) {
+      ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    } else if (fn === OPS.transform && Array.isArray(args) && args.length === 6) {
+      ctm = Util.transform(ctm, args);
+    } else if (fn === OPS.paintFormXObjectBegin) {
+      formDepthStack.push(stack.length);
+      stack.push([...ctm]);
+      if (Array.isArray(args) && Array.isArray(args[0]) && args[0].length === 6) {
+        ctm = Util.transform(ctm, args[0]);
+      }
+    } else if (fn === OPS.paintFormXObjectEnd) {
+      const targetDepth = formDepthStack.pop();
+      if (targetDepth !== undefined) {
+        while (stack.length > targetDepth + 1) stack.pop();
+      }
+      ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    } else if (
+      fn === OPS.paintImageXObject ||
+      fn === OPS.paintInlineImageXObject ||
+      fn === OPS.paintImageMaskXObject
+    ) {
+      const corners = [
+        [0, 0],
+        [1, 0],
+        [0, 1],
+        [1, 1],
+      ].map(([u, v]) => [ctm[0] * u + ctm[2] * v + ctm[4], ctm[1] * u + ctm[3] * v + ctm[5]]);
+
+      const xs = corners.map((c) => c[0]);
+      const ys = corners.map((c) => c[1]);
+      const minX = Math.max(0, Math.min(...xs));
+      const maxX = Math.min(pageWidth, Math.max(...xs));
+      const minY = Math.max(0, Math.min(...ys));
+      const maxY = Math.min(pageHeight, Math.max(...ys));
+      const w = maxX - minX;
+      const h = maxY - minY;
+
+      // Ignore 1px spacers and full-page solid backgrounds
+      if (w >= 12 && h >= 12 && !(w > pageWidth * 0.92 && h > pageHeight * 0.92)) {
+        detectedBoxes.push({ minX, minY, maxX, maxY, isVector: false });
+      }
+    } else if (fn === OPS.constructPath && Array.isArray(args) && Array.isArray(args[2]) && args[2].length === 4) {
+      // args[2] is path minMax [minX, minY, maxX, maxY] in current user space
+      const [bx0, by0, bx1, by1] = args[2];
+      if (Number.isFinite(bx0) && Number.isFinite(by0) && Number.isFinite(bx1) && Number.isFinite(by1)) {
+        const corners = [
+          [bx0, by0],
+          [bx1, by0],
+          [bx0, by1],
+          [bx1, by1],
+        ].map(([u, v]) => [ctm[0] * u + ctm[2] * v + ctm[4], ctm[1] * u + ctm[3] * v + ctm[5]]);
+        const minX = Math.max(0, Math.min(...corners.map((c) => c[0])));
+        const maxX = Math.min(pageWidth, Math.max(...corners.map((c) => c[0])));
+        const minY = Math.max(0, Math.min(...corners.map((c) => c[1])));
+        const maxY = Math.min(pageHeight, Math.max(...corners.map((c) => c[1])));
+        const w = maxX - minX;
+        const h = maxY - minY;
+        // Track vector artwork positioned strictly above the first text line (e.g., school/company vector logo)
+        if (minY > highestTextY + 4 && w >= 4 && h >= 4 && w < pageWidth * 0.9 && h < 200) {
+          vectorHeaderBoxes.push({ minX, minY, maxX, maxY });
+        }
+      }
+    }
+  }
+
+  // Merge overlapping/adjacent raster image boxes (or vector header logo boxes)
+  const mergedBoxes: Array<{ minX: number; minY: number; maxX: number; maxY: number }> = [];
+  for (const box of detectedBoxes) {
+    // Skip if normal body text sits inside this image (e.g., shaded background card)
+    const overlappingChars = rawTextItems
+      .filter((t) => t.x >= box.minX + 2 && t.x <= box.maxX - 2 && t.y >= box.minY + 2 && t.y <= box.maxY - 2)
+      .reduce((acc, t) => acc + t.str.trim().length, 0);
+    if (overlappingChars > 12) continue;
+
+    const existing = mergedBoxes.find(
+      (m) =>
+        !(
+          box.maxX < m.minX - 6 ||
+          box.minX > m.maxX + 6 ||
+          box.maxY < m.minY - 6 ||
+          box.minY > m.maxY + 6
+        )
+    );
+    if (existing) {
+      existing.minX = Math.min(existing.minX, box.minX);
+      existing.minY = Math.min(existing.minY, box.minY);
+      existing.maxX = Math.max(existing.maxX, box.maxX);
+      existing.maxY = Math.max(existing.maxY, box.maxY);
+    } else {
+      mergedBoxes.push({ minX: box.minX, minY: box.minY, maxX: box.maxX, maxY: box.maxY });
+    }
+  }
+
+  // If no raster logo was detected in the top band above text, merge top vector logo paths
+  if (vectorHeaderBoxes.length >= 2 && mergedBoxes.every((m) => m.maxY <= highestTextY + 2)) {
+    const vMinX = Math.min(...vectorHeaderBoxes.map((b) => b.minX));
+    const vMaxX = Math.max(...vectorHeaderBoxes.map((b) => b.maxX));
+    const vMinY = Math.min(...vectorHeaderBoxes.map((b) => b.minY));
+    const vMaxY = Math.max(...vectorHeaderBoxes.map((b) => b.maxY));
+    if (vMaxX - vMinX >= 25 && vMaxY - vMinY >= 18) {
+      mergedBoxes.push({ minX: vMinX, minY: vMinY, maxX: vMaxX, maxY: vMaxY });
+    }
+  }
+
+  if (mergedBoxes.length === 0) return [];
+
+  // Render the page once at 2.5x DPI and cleanly crop each detected visual box
+  const scale = 2.5;
+  const viewport = page.getViewport({ scale });
+  const pageCanvas = document.createElement('canvas');
+  pageCanvas.width = Math.ceil(viewport.width);
+  pageCanvas.height = Math.ceil(viewport.height);
+  const pageCtx = pageCanvas.getContext('2d');
+  if (!pageCtx) return [];
+
+  pageCtx.fillStyle = '#ffffff';
+  pageCtx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
+  await page.render({ canvasContext: pageCtx, viewport }).promise;
+
+  const images: StructuredPdfImage[] = [];
+  for (const box of mergedBoxes) {
+    const pad = 2;
+    const sx = Math.max(0, Math.floor((box.minX - pad) * scale));
+    const sy = Math.max(0, Math.floor((pageHeight - box.maxY - pad) * scale));
+    const sw = Math.min(pageCanvas.width - sx, Math.ceil((box.maxX - box.minX + pad * 2) * scale));
+    const sh = Math.min(pageCanvas.height - sy, Math.ceil((box.maxY - box.minY + pad * 2) * scale));
+    if (sw < 16 || sh < 16) continue;
+
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = sw;
+    cropCanvas.height = sh;
+    const cropCtx = cropCanvas.getContext('2d');
+    if (!cropCtx) continue;
+
+    cropCtx.drawImage(pageCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    const dataUrl = cropCanvas.toDataURL('image/png');
+    const b64 = dataUrl.split(',')[1];
+    if (!b64) continue;
+    const bin = atob(b64);
+    const pngData = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) pngData[k] = bin.charCodeAt(k);
+
+    const widthPts = box.maxX - box.minX;
+    const heightPts = box.maxY - box.minY;
+    const leftGap = box.minX;
+    const rightGap = pageWidth - box.maxX;
+    let alignment: 'left' | 'center' | 'right' = 'left';
+    if (leftGap > 60 && rightGap > 60 && Math.abs(leftGap - rightGap) <= 35) {
+      alignment = 'center';
+    } else if (leftGap > pageWidth * 0.45 && rightGap < 95) {
+      alignment = 'right';
+    }
+
+    images.push({
+      yTop: box.maxY,
+      yBottom: box.minY,
+      xLeft: box.minX,
+      widthPts,
+      heightPts,
+      alignment,
+      pngData,
+    });
+  }
+
+  return images.sort((a, b) => b.yTop - a.yTop);
+}
+
 /**
- * Extracts spatially grouped lines and columns from PDF using PDF.js text coordinates.
- * Preserves horizontal positioning to distinguish columns in tables and eliminate footer noise.
+ * Extracts spatially grouped lines, columns, superscripts/subscripts, font styles,
+ * horizontal alignments, and embedded visual images from PDF pages.
  */
 async function extractStructuredPdfDoc(pdfData: ArrayBuffer): Promise<StructuredPdfDoc> {
   const safeData = clonePdfBuffer(pdfData);
@@ -371,67 +638,171 @@ async function extractStructuredPdfDoc(pdfData: ArrayBuffer): Promise<Structured
   const numPages = pdf.numPages;
 
   let docRunningHeader = '';
+  let hasFooter = false;
   const pages: StructuredPdfPage[] = [];
 
   for (let pageNum = 1; pageNum <= numPages; pageNum++) {
     const page = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1.0 });
+    const pageWidth = viewport.width || 595.28;
+    const pageHeight = viewport.height || 841.89;
+
+    // Populate commonObjs fonts before inspecting text styles
+    try {
+      await page.getOperatorList();
+    } catch {
+      // ignore
+    }
+
     const content = await page.getTextContent();
+    const styles = (content.styles || {}) as Record<string, any>;
+
     const rawItems: StructuredPdfItem[] = (content.items as Array<any>)
       .filter((it) => it.str && it.str.trim())
-      .map((it) => ({
-        str: it.str,
-        x: it.transform[4],
-        y: it.transform[5],
-        w: it.width || 0,
-        fontSize: Math.hypot(it.transform[0], it.transform[1]) || it.height || 10,
-      }));
+      .map((it) => {
+        const fontStyle = resolvePdfFontStyle(page, styles, it.fontName);
+        return {
+          str: it.str,
+          x: it.transform[4],
+          y: it.transform[5],
+          w: it.width || 0,
+          fontSize: Math.hypot(it.transform[0], it.transform[1]) || it.height || 10,
+          isBold: fontStyle.isBold,
+          isItalic: fontStyle.isItalic,
+          fontFamily: fontStyle.fontFamily,
+          script: 'normal',
+        };
+      });
 
-    // Group items into horizontal line buckets
-    rawItems.sort((a, b) => b.y - a.y);
-    const lineBuckets: Array<{ y: number; items: StructuredPdfItem[] }> = [];
+    // Extract images & top logos, and skip text items fully contained inside cropped images
+    let pageImages: StructuredPdfImage[] = [];
+    try {
+      pageImages = await extractPageVisualImages(page, pageWidth, pageHeight, rawItems);
+    } catch {
+      pageImages = [];
+    }
 
-    for (const item of rawItems) {
+    const nonImageTextItems = rawItems.filter(
+      (it) =>
+        !pageImages.some(
+          (img) =>
+            it.x >= img.xLeft - 2 &&
+            it.x <= img.xLeft + img.widthPts + 2 &&
+            it.y >= img.yBottom - 2 &&
+            it.y <= img.yTop + 2
+        )
+    );
+
+    // Group items into horizontal line buckets.
+    // Assign larger font items first so superscripts/subscripts (e.g. "7" + "th") attach cleanly
+    // to the base line instead of spawning a separate line above!
+    const itemsForBucketing = [...nonImageTextItems].sort(
+      (a, b) => b.fontSize - a.fontSize || b.y - a.y
+    );
+
+    const lineBuckets: Array<{ y: number; maxFont: number; items: StructuredPdfItem[] }> = [];
+
+    for (const item of itemsForBucketing) {
       let bucket = lineBuckets.find((b) => Math.abs(b.y - item.y) <= 3.5);
+
+      if (!bucket && item.fontSize <= 11.5) {
+        // Check for superscript/subscript adjacent to an existing line
+        bucket = lineBuckets.find((b) => {
+          if (item.fontSize > b.maxFont * 0.82) return false;
+          const dy = item.y - b.y;
+          const withinSuperscriptBand = dy >= -b.maxFont * 0.35 && dy <= b.maxFont * 0.65;
+          if (!withinSuperscriptBand) return false;
+          return b.items.some(
+            (existing) =>
+              (item.x >= existing.x - 4 && item.x <= existing.x + existing.w + 16) ||
+              (existing.x >= item.x - 4 && existing.x <= item.x + item.w + 16)
+          );
+        });
+
+        if (bucket) {
+          const dy = item.y - bucket.y;
+          if (dy >= 2.0) item.script = 'super';
+          else if (dy <= -2.0) item.script = 'sub';
+        }
+      }
+
       if (!bucket) {
-        bucket = { y: item.y, items: [] };
+        bucket = { y: item.y, maxFont: item.fontSize, items: [] };
         lineBuckets.push(bucket);
+      } else {
+        bucket.maxFont = Math.max(bucket.maxFont, item.fontSize);
       }
       bucket.items.push(item);
     }
 
     lineBuckets.sort((a, b) => b.y - a.y);
 
-    // Identify running header or footer
+    // Detect genuine running footer only if present at bottom (y < 35)
     for (const b of lineBuckets) {
       if (b.y < 35) {
-        const text = b.items.map((i) => i.str).join(' ');
-        if (!docRunningHeader && text.includes('|')) {
-          docRunningHeader = text.replace(/Page\s+\d+.*$/i, '').trim();
+        const text = b.items.map((i) => i.str).join(' ').trim();
+        if (text) {
+          hasFooter = true;
+          if (!docRunningHeader && text.includes('|')) {
+            docRunningHeader = text.replace(/Page\s+\d+.*$/i, '').trim();
+          }
         }
       }
     }
 
-    // Filter out running footer (y < 35)
+    // Filter out bottom running footer (y < 35)
     const contentLines = lineBuckets.filter((b) => b.y >= 35);
 
-    // Segment lines into columns based on horizontal spacing
+    // Segment lines into columns based on horizontal gaps
     const structuredLines: StructuredPdfLine[] = contentLines.map((b) => {
       b.items.sort((a, b) => a.x - b.x);
       const cells: StructuredPdfCell[] = [];
       let currentCell: StructuredPdfCell | null = null;
 
       for (const it of b.items) {
+        const span: StructuredPdfSpan = {
+          text: it.str,
+          isBold: it.isBold,
+          isItalic: it.isItalic,
+          fontFamily: it.fontFamily,
+          fontSize: it.fontSize,
+          script: it.script || 'normal',
+        };
+
         if (!currentCell) {
-          currentCell = { text: it.str, x: it.x, w: it.w, fontSize: it.fontSize };
+          currentCell = {
+            text: it.str,
+            x: it.x,
+            w: it.w,
+            fontSize: it.fontSize,
+            spans: [span],
+          };
         } else {
           const gap = it.x - (currentCell.x + currentCell.w);
           if (gap >= 22) {
             cells.push({ ...currentCell, text: currentCell.text.trim() });
-            currentCell = { text: it.str, x: it.x, w: it.w, fontSize: it.fontSize };
+            currentCell = {
+              text: it.str,
+              x: it.x,
+              w: it.w,
+              fontSize: it.fontSize,
+              spans: [span],
+            };
           } else {
-            const needsSpace = !currentCell.text.endsWith(' ') && !it.str.startsWith(' ');
-            currentCell.text += (needsSpace ? ' ' : '') + it.str;
-            currentCell.w = it.x + it.w - currentCell.x;
+            const prevText = currentCell.text;
+            const needsSpace =
+              span.script === 'normal' &&
+              gap >= 1.5 &&
+              !prevText.endsWith(' ') &&
+              !it.str.startsWith(' ');
+            if (needsSpace) {
+              currentCell.spans.push({ ...span, text: ' ' + it.str });
+              currentCell.text += ' ' + it.str;
+            } else {
+              currentCell.spans.push(span);
+              currentCell.text += it.str;
+            }
+            currentCell.w = Math.max(currentCell.w, it.x + it.w - currentCell.x);
           }
         }
       }
@@ -439,12 +810,34 @@ async function extractStructuredPdfDoc(pdfData: ArrayBuffer): Promise<Structured
         cells.push({ ...currentCell, text: currentCell.text.trim() });
       }
 
+      const normalItems = b.items.filter((it) => it.script !== 'super' && it.script !== 'sub');
+      const fontSample = normalItems.length > 0 ? normalItems : b.items;
       const avgFontSize =
-        b.items.reduce((acc, it) => acc + it.fontSize, 0) / (b.items.length || 1);
+        fontSample.reduce((acc, it) => acc + it.fontSize, 0) / (fontSample.length || 1);
+
+      const xStart = cells[0]?.x ?? 0;
+      const xEnd = cells.length > 0 ? cells[cells.length - 1].x + cells[cells.length - 1].w : 0;
+      const leftSpace = xStart;
+      const rightSpace = pageWidth - xEnd;
+
+      let alignment: 'left' | 'center' | 'right' = 'left';
+      if (
+        cells.length === 1 &&
+        leftSpace > 75 &&
+        rightSpace > 75 &&
+        Math.abs(leftSpace - rightSpace) <= 28
+      ) {
+        alignment = 'center';
+      } else if (cells.length === 1 && leftSpace > pageWidth * 0.45 && rightSpace < 95) {
+        alignment = 'right';
+      }
 
       return {
         y: b.y,
         fontSize: avgFontSize,
+        xStart,
+        xEnd,
+        alignment,
         cells,
         fullText: cells.map((c) => c.text).join(' '),
       };
@@ -452,20 +845,42 @@ async function extractStructuredPdfDoc(pdfData: ArrayBuffer): Promise<Structured
 
     pages.push({
       pageNumber: pageNum,
+      pageWidth,
+      pageHeight,
       lines: structuredLines,
+      images: pageImages,
     });
   }
 
   return {
     runningHeader: docRunningHeader,
+    hasFooter,
     pages,
   };
 }
 
+function buildTextRunsFromCell(
+  cell: StructuredPdfCell,
+  overrides?: { color?: string; bold?: boolean; sizeHalfPts?: number }
+): TextRun[] {
+  return cell.spans.map((s) => {
+    const baseSize = overrides?.sizeHalfPts ?? Math.max(14, Math.round(s.fontSize * 2));
+    return new TextRun({
+      text: s.text,
+      font: s.fontFamily,
+      size: s.script !== 'normal' ? Math.max(12, Math.round(baseSize * 0.85)) : baseSize,
+      bold: overrides?.bold !== undefined ? overrides.bold : s.isBold,
+      italics: s.isItalic,
+      superScript: s.script === 'super',
+      subScript: s.script === 'sub',
+      color: overrides?.color ?? '111111',
+    });
+  });
+}
+
 /**
  * PDF to Word (.docx)
- * High-fidelity layout and table reconstruction engine matching iLovePDF standards.
- * Detects real tables with styled headers, alternating rows, borders, callouts, and clean paragraphs.
+ * High-fidelity layout, image, superscript, alignment, and table reconstruction engine.
  */
 export async function convertPdfToWord(
   pdfData: ArrayBuffer,
@@ -477,15 +892,59 @@ export async function convertPdfToWord(
   for (let pageIdx = 0; pageIdx < structuredDoc.pages.length; pageIdx++) {
     const page = structuredDoc.pages[pageIdx];
     const pageLines = page.lines;
+    const pageImages = [...page.images];
     const isFirstPage = pageIdx === 0;
 
     let i = 0;
+    let imgCursor = 0;
     let isPageStart = true;
+
+    const flushImagesAboveY = (targetY: number) => {
+      while (imgCursor < pageImages.length && pageImages[imgCursor].yTop >= targetY) {
+        const img = pageImages[imgCursor];
+        // Convert PDF points (72 DPI) -> docx transformation pixels (96 DPI), capped cleanly
+        const pxScale = 96 / 72;
+        let widthPx = Math.round(img.widthPts * pxScale);
+        let heightPx = Math.round(img.heightPts * pxScale);
+        const maxWPx = 600;
+        if (widthPx > maxWPx) {
+          const ratio = maxWPx / widthPx;
+          widthPx = maxWPx;
+          heightPx = Math.round(heightPx * ratio);
+        }
+
+        sectionsChildren.push(
+          new Paragraph({
+            pageBreakBefore: !isFirstPage && isPageStart,
+            alignment:
+              img.alignment === 'center'
+                ? AlignmentType.CENTER
+                : img.alignment === 'right'
+                ? AlignmentType.RIGHT
+                : AlignmentType.LEFT,
+            spacing: { after: 140 },
+            children: [
+              new ImageRun({
+                type: 'png',
+                data: img.pngData,
+                transformation: {
+                  width: Math.max(20, widthPx),
+                  height: Math.max(20, heightPx),
+                },
+              }),
+            ],
+          })
+        );
+        isPageStart = false;
+        imgCursor++;
+      }
+    };
 
     while (i < pageLines.length) {
       const line = pageLines[i];
-      const trimmedText = line.fullText.trim();
+      flushImagesAboveY(line.y);
 
+      const trimmedText = line.fullText.trim();
       if (!trimmedText) {
         i++;
         continue;
@@ -568,7 +1027,7 @@ export async function convertPdfToWord(
         continue;
       }
 
-      // 2. Detect Tables (2 or more consecutive rows with >= 2 cells and consistent row spacing)
+      // 2. Detect Multi-Row Tables (2 or more consecutive rows with >= 2 columns)
       if (line.cells.length >= 2) {
         const tableLines: StructuredPdfLine[] = [line];
         let j = i + 1;
@@ -585,7 +1044,6 @@ export async function convertPdfToWord(
         if (tableLines.length >= 2) {
           const maxCols = Math.max(...tableLines.map((tl) => tl.cells.length));
 
-          // Estimate column widths by inspecting character lengths
           const colLens: number[] = new Array(maxCols).fill(10);
           for (const tl of tableLines) {
             tl.cells.forEach((c, cIdx) => {
@@ -635,14 +1093,13 @@ export async function convertPdfToWord(
                         : isHeader && maxCols > 3 && c > 1
                         ? AlignmentType.RIGHT
                         : AlignmentType.LEFT,
-                      children: [
-                        new TextRun({
-                          text: cellText,
-                          bold: isHeader,
-                          color: isHeader ? 'FFFFFF' : '222222',
-                          size: 17,
-                        }),
-                      ],
+                      children: cellData
+                        ? buildTextRunsFromCell(cellData, {
+                            bold: isHeader,
+                            color: isHeader ? 'FFFFFF' : '222222',
+                            sizeHalfPts: 17,
+                          })
+                        : [new TextRun({ text: '' })],
                     }),
                   ],
                 })
@@ -668,46 +1125,36 @@ export async function convertPdfToWord(
           isPageStart = false;
           continue;
         }
+
+        // Single split line (e.g., "Class – 7th" on left + "Subject – Computer" on right)
+        if (line.cells.length === 2) {
+          const leftRuns = buildTextRunsFromCell(line.cells[0]);
+          const rightRuns = buildTextRunsFromCell(line.cells[1]);
+          sectionsChildren.push(
+            new Paragraph({
+              pageBreakBefore: !isFirstPage && isPageStart,
+              tabStops: [{ type: TabStopType.RIGHT, position: TabStopPosition.MAX }],
+              spacing: { before: 120, after: 180 },
+              children: [
+                ...leftRuns,
+                new TextRun({ text: '\t' }),
+                ...rightRuns,
+              ],
+            })
+          );
+          i++;
+          isPageStart = false;
+          continue;
+        }
       }
 
-      // 3. Page 1 Title and Subtitles
-      if (isFirstPage && line.fontSize >= 18 && i < 3) {
-        sectionsChildren.push(
-          new Paragraph({
-            text: trimmedText,
-            heading: HeadingLevel.TITLE,
-            alignment: AlignmentType.CENTER,
-            spacing: { before: isPageStart ? 240 : 160, after: 140 },
-          })
-        );
-        i++;
-        isPageStart = false;
-        continue;
-      }
+      // 3. Numbered Section Heading (e.g. "1. Executive Summary" without trailing period)
+      const isNumberedSectionHeading =
+        /^\d+\.\s+[A-Z]/.test(trimmedText) &&
+        trimmedText.length < 75 &&
+        !trimmedText.endsWith('.');
 
-      if (isFirstPage && line.fontSize >= 12 && i < 5) {
-        sectionsChildren.push(
-          new Paragraph({
-            alignment: AlignmentType.CENTER,
-            spacing: { after: 200 },
-            children: [
-              new TextRun({
-                text: trimmedText,
-                bold: true,
-                color: '44647C',
-                size: 22,
-              }),
-            ],
-          })
-        );
-        i++;
-        isPageStart = false;
-        continue;
-      }
-
-      // 4. Section Headings (e.g. "1. Executive Summary", "2. Dataset Structure")
-      const isHeading1 = /^\d+\.\s+[A-Z]/.test(trimmedText) && trimmedText.length < 80;
-      if (isHeading1) {
+      if (isNumberedSectionHeading) {
         sectionsChildren.push(
           new Paragraph({
             pageBreakBefore: !isFirstPage && isPageStart,
@@ -718,7 +1165,7 @@ export async function convertPdfToWord(
                 text: trimmedText,
                 bold: true,
                 color: '113B5D',
-                size: 26,
+                size: Math.max(24, Math.round(line.fontSize * 2)),
               }),
             ],
           })
@@ -728,7 +1175,7 @@ export async function convertPdfToWord(
         continue;
       }
 
-      // 5. Findings with Lead-in Bold ("Finding 1 – ... Evidence: ... Business meaning: ...")
+      // 4. Findings with Lead-in Bold ("Finding 1 – ... Evidence: ... Business meaning: ...")
       if (/^Finding\s+\d+/i.test(trimmedText)) {
         let findingFull = trimmedText;
         while (
@@ -771,8 +1218,33 @@ export async function convertPdfToWord(
         continue;
       }
 
-      // 6. Numbered Recommendations with Bold Lead-in Sentence
-      if (/^\d+\.\s+[A-Z]/.test(trimmedText) && trimmedText.includes('.')) {
+      // 5. Centered Title / Subtitle / Centered Heading preserved from actual PDF alignment
+      if (line.alignment === 'center') {
+        const lineRuns = line.cells.flatMap((c) => buildTextRunsFromCell(c));
+        sectionsChildren.push(
+          new Paragraph({
+            pageBreakBefore: !isFirstPage && isPageStart,
+            alignment: AlignmentType.CENTER,
+            spacing: { before: isPageStart ? 180 : 120, after: 160 },
+            children: lineRuns,
+          })
+        );
+        i++;
+        isPageStart = false;
+        continue;
+      }
+
+      // 6. Multi-sentence Recommendation Lead-in (only when PDF itself bolded lead-in OR has 2 sentences where 1st is <=55 chars and no list question pattern)
+      const isMultiSentenceRec =
+        /^\d+\.\s+[A-Z]/.test(trimmedText) &&
+        !trimmedText.startsWith('1. Write ') &&
+        (() => {
+          const firstDot = trimmedText.indexOf('.');
+          const secondDot = trimmedText.indexOf('.', firstDot + 1);
+          return secondDot > 0 && secondDot - firstDot < 55 && trimmedText.length - secondDot > 20;
+        })();
+
+      if (isMultiSentenceRec) {
         let recFull = trimmedText;
         while (
           i + 1 < pageLines.length &&
@@ -786,57 +1258,19 @@ export async function convertPdfToWord(
 
         const firstDotIdx = recFull.indexOf('.');
         const secondDotIdx = recFull.indexOf('.', firstDotIdx + 1);
-
-        const runs: TextRun[] = [];
-        if (secondDotIdx > 0 && secondDotIdx - firstDotIdx < 60) {
-          runs.push(
-            new TextRun({
-              text: recFull.slice(0, secondDotIdx + 1),
-              bold: true,
-              color: '113B5D',
-            })
-          );
-          runs.push(
-            new TextRun({
-              text: recFull.slice(secondDotIdx + 1),
-              color: '333333',
-            })
-          );
-        } else {
-          runs.push(
-            new TextRun({
-              text: recFull,
-              color: '333333',
-            })
-          );
-        }
-
         sectionsChildren.push(
           new Paragraph({
             spacing: { after: 140, line: 260 },
-            children: runs,
-          })
-        );
-        i++;
-        isPageStart = false;
-        continue;
-      }
-
-      // 7. Page 1 Metadata Key-Value pairs
-      if (
-        isFirstPage &&
-        /^(Prepared by|Dataset|Analysis period|SQL platform|Submission companion):/i.test(
-          trimmedText
-        )
-      ) {
-        const [label, ...val] = trimmedText.split(':');
-        sectionsChildren.push(
-          new Paragraph({
-            spacing: { after: 80 },
-            alignment: AlignmentType.CENTER,
             children: [
-              new TextRun({ text: label + ': ', bold: true, color: '113B5D', size: 20 }),
-              new TextRun({ text: val.join(':').trim(), color: '444444', size: 20 }),
+              new TextRun({
+                text: recFull.slice(0, secondDotIdx + 1),
+                bold: true,
+                color: '113B5D',
+              }),
+              new TextRun({
+                text: recFull.slice(secondDotIdx + 1),
+                color: '333333',
+              }),
             ],
           })
         );
@@ -845,103 +1279,127 @@ export async function convertPdfToWord(
         continue;
       }
 
-      // 8. Normal flowing text paragraph (accumulate wrapped lines seamlessly)
-      let paragraphText = trimmedText;
+      // 7. Flowing Text Paragraph — accumulate tightly wrapped lines, keeping separate items (e.g. numbered questions, list rows) distinct!
+      const mergedRuns: TextRun[] = line.cells.flatMap((c) => buildTextRunsFromCell(c));
       let nextLineIdx = i + 1;
+      const maxWrapSpacing = Math.max(17, line.fontSize * 1.48);
+
       while (
         nextLineIdx < pageLines.length &&
         pageLines[nextLineIdx].cells.length === 1 &&
-        !/^(Submission note|Scope rule|Important|Note|Notice|Finding|\d+\.)/i.test(
-          pageLines[nextLineIdx].fullText
+        pageLines[nextLineIdx].alignment === line.alignment &&
+        !/^(Submission note|Scope rule|Important|Note|Notice|Finding\s+\d+|\d+\.\s*\S|Percentage\b|[•\-*]\s+)/i.test(
+          pageLines[nextLineIdx].fullText.trim()
         )
       ) {
         const dy = pageLines[nextLineIdx - 1].y - pageLines[nextLineIdx].y;
-        if (dy >= 9 && dy <= 18) {
-          paragraphText += ' ' + pageLines[nextLineIdx].fullText.trim();
+        const hasImageBetween = pageImages.some(
+          (img) => img.yTop <= pageLines[nextLineIdx - 1].y && img.yTop >= pageLines[nextLineIdx].y
+        );
+        if (!hasImageBetween && dy >= 8 && dy <= maxWrapSpacing) {
+          mergedRuns.push(
+            new TextRun({
+              text: ' ',
+              font: line.cells[0]?.spans[0]?.fontFamily || 'Calibri',
+              size: Math.max(14, Math.round(line.fontSize * 2)),
+            })
+          );
+          mergedRuns.push(...pageLines[nextLineIdx].cells.flatMap((c) => buildTextRunsFromCell(c)));
           nextLineIdx++;
         } else {
           break;
         }
       }
 
+      const nextDy =
+        nextLineIdx < pageLines.length ? pageLines[nextLineIdx - 1].y - pageLines[nextLineIdx].y : 18;
+      const afterSpacing = nextDy > line.fontSize * 1.6 ? 160 : 110;
+
       sectionsChildren.push(
         new Paragraph({
           pageBreakBefore: !isFirstPage && isPageStart,
-          spacing: { after: 140, line: 260 },
-          children: [
-            new TextRun({
-              text: paragraphText,
-              color: '222222',
-              size: 20,
-            }),
-          ],
+          alignment:
+            line.alignment === 'right'
+              ? AlignmentType.RIGHT
+              : AlignmentType.LEFT,
+          spacing: { after: afterSpacing, line: 250 },
+          children: mergedRuns,
         })
       );
 
       i = nextLineIdx;
       isPageStart = false;
     }
+
+    // Flush any remaining images below the last text line on this page
+    flushImagesAboveY(-9999);
   }
 
   const cleanDocTitle = fileName.replace(/\.[^/.]+$/, '');
 
+  const sectionConfig: any = {
+    properties: {
+      page: {
+        margin: {
+          top: 900,
+          bottom: 900,
+          left: 1000,
+          right: 1000,
+        },
+      },
+    },
+    children: sectionsChildren,
+  };
+
+  if (structuredDoc.runningHeader) {
+    sectionConfig.headers = {
+      default: new Header({
+        children: [
+          new Paragraph({
+            alignment: AlignmentType.RIGHT,
+            spacing: { after: 200 },
+            children: [
+              new TextRun({
+                text: structuredDoc.runningHeader,
+                color: '888888',
+                size: 16,
+              }),
+            ],
+          }),
+        ],
+      }),
+    };
+  }
+
+  if (structuredDoc.hasFooter) {
+    sectionConfig.footers = {
+      default: new Footer({
+        children: [
+          new Paragraph({
+            alignment: AlignmentType.RIGHT,
+            spacing: { before: 200 },
+            children: [
+              new TextRun({
+                text: 'Page ',
+                color: '888888',
+                size: 16,
+              }),
+              new TextRun({
+                children: [PageNumber.CURRENT],
+                color: '888888',
+                size: 16,
+              }),
+            ],
+          }),
+        ],
+      }),
+    };
+  }
+
   const doc = new Document({
     creator: 'Codemaniac Studio PDF to Word Engine',
     title: cleanDocTitle,
-    sections: [
-      {
-        properties: {
-          page: {
-            margin: {
-              top: 1000,
-              bottom: 900,
-              left: 1000,
-              right: 1000,
-            },
-          },
-        },
-        headers: {
-          default: new Header({
-            children: [
-              new Paragraph({
-                alignment: AlignmentType.RIGHT,
-                spacing: { after: 200 },
-                children: [
-                  new TextRun({
-                    text: structuredDoc.runningHeader || cleanDocTitle,
-                    color: '888888',
-                    size: 16,
-                  }),
-                ],
-              }),
-            ],
-          }),
-        },
-        footers: {
-          default: new Footer({
-            children: [
-              new Paragraph({
-                alignment: AlignmentType.RIGHT,
-                spacing: { before: 200 },
-                children: [
-                  new TextRun({
-                    text: 'Page ',
-                    color: '888888',
-                    size: 16,
-                  }),
-                  new TextRun({
-                    children: [PageNumber.CURRENT],
-                    color: '888888',
-                    size: 16,
-                  }),
-                ],
-              }),
-            ],
-          }),
-        },
-        children: sectionsChildren,
-      },
-    ],
+    sections: [sectionConfig],
   });
 
   return await Packer.toBlob(doc);
